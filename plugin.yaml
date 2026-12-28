@@ -1,0 +1,4 @@
+name: sonovect-host
+version: 0.5.2
+description: Native Sonovect speech recognition for Hermes voice messages and authenticated dictation.
+author: talentshf
