@@ -2,7 +2,7 @@
 
 Use a [Sonovect](https://github.com/talentshf/sonovect) server for incoming voice messages and browser dictation in Hermes. The native provider is `sonovect-native`. The `sonovect-host` toolset provides `sonovect_current_voice` for optional recovery within the current turn.
 
-The provider checks the sender, profile and audio file before uploading a voice message. It accepts dictation through the authenticated Hermes recording route on the gateway's launch profile. The recovery tool takes only a zero-based attachment index. It cannot submit arbitrary paths or forward audio to a backup provider. Per-profile receipts in `sonovect-receipts` retain job identifiers and fingerprints for recovery without storing the transcript.
+The provider checks the sender, profile and audio file before uploading a voice message. Dictation follows the profile selected by the authenticated Hermes audio route. Profiles on a shared gateway use their own connection, settings and receipts. The recovery tool takes only a zero-based attachment index. It cannot submit arbitrary paths or forward audio to a backup provider. Per-profile receipts in `sonovect-receipts` retain job identifiers and fingerprints for recovery without storing the transcript.
 
 ## Install
 
@@ -39,7 +39,7 @@ stt:
 
 Use an origin without path, query or credentials. The two endpoint settings must match. Prefer HTTPS. HTTP sends audio and authorization data in clear text on the configured network. Only grant the recovery toolset on channels that should have it.
 
-Restart the gateway when idle after installation or when changing web recording support. The recording middleware must be installed before the first HTTP request.
+On a shared gateway, install the same plugin version and enable web recording on the launch profile and each profile that uses dictation. Restart the gateway when idle after installation or when changing web recording support. The recording middleware must be installed before the first HTTP request.
 
 ## Updates
 

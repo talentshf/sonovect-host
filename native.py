@@ -134,6 +134,13 @@ def connection(config):
     return Transport(binary, child), target
 
 
+def speech_settings(cfg):
+    # Unrelated plugins and tools can reload while a recording is in flight.
+    plugins = cfg['plugins']
+    return (cfg['stt'], cfg.get('mcp_servers', {}).get('sonovect'), plugins['entries']['sonovect-host'],
+            'sonovect-host' in plugins.get('enabled', ()), 'sonovect-host' in plugins.get('disabled', ()))
+
+
 def token(turn, path):
     return core.fingerprint(str(turn.home),turn.event,turn.session,turn.sender,turn.index,str(path))
 
@@ -175,8 +182,7 @@ def handle(index, requested=None, hints=None):
         def still_allowed():
             if not granted():
                 return False
-            fresh = load_config()
-            return all(cfg.get(k) == fresh.get(k) for k in ('stt','mcp_servers','plugins'))
+            return speech_settings(cfg) == speech_settings(load_config())
         turn = replace(turn, current=still_allowed)
         if not turn.current() or core.checked_digest(path) != path.parent.name:
             raise PermissionError
@@ -235,8 +241,7 @@ def direct(request, file_path, hints):
     def current():
         if scope._SESSION_TURN_EVENT.get() is not None or not turn.current():
             return False
-        fresh = load_config()
-        return all(cfg.get(k) == fresh.get(k) for k in ('stt', 'mcp_servers', 'plugins'))
+        return speech_settings(cfg) == speech_settings(load_config())
 
     if not current():
         raise PermissionError
@@ -265,10 +270,14 @@ class Provider(TranscriptionProvider):
                 answer = direct(request, file_path, extra)
             else:
                 event = scope._SESSION_TURN_EVENT.get()
-                index = event.media_urls.index(file_path)
-                answer = handle(index, file_path, extra)
-        except Exception:
+                if not event or file_path not in event.media_urls:
+                    raise PermissionError
+                answer = handle(event.media_urls.index(file_path), file_path, extra)
+        except PermissionError:
             answer = core.Outcome('not_authorized')
+        except Exception as exc:
+            log.warning('Transcription failed (%s)', type(exc).__name__)
+            answer = core.Outcome('input_or_configuration')
         if answer.code in ('succeeded', 'backup') and answer.text:
             return dict(success=True, transcript=answer.text, provider=NAME)
         if answer.code == 'silence':

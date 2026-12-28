@@ -168,7 +168,8 @@ async def check():
                     event.reset(mark)
             def foreign(file_path, **hints):
                 grant = native.recording.current_request()
-                grant.home = home/'other'
+                grant.scope['state']['native_http_principal'] = {
+                    'purpose': 'native-http', 'profile_id': str(home/'other')}
                 return original(file_path, **hints)
             def invalid_session(file_path, **hints):
                 native.recording.current_request().scope['state']['session'] = False
@@ -211,6 +212,10 @@ async def check():
                 assert not Path(fn.call_args.args[0]).exists()
             def revoked(action, arg, **kw):
                 assert kw['authorize']()
+                unrelated = json.loads(json.dumps(config))
+                unrelated.setdefault('mcp_servers', {})['other'] = {'enabled': True}
+                with patch.object(native, 'load_config', return_value=unrelated):
+                    assert kw['authorize']()
                 disabled = json.loads(json.dumps(config))
                 disabled['plugins']['entries']['sonovect-host']['settings']['web_recording'] = False
                 with patch.object(native, 'load_config', return_value=disabled):
@@ -218,6 +223,9 @@ async def check():
                 native.recording.current_request().close()
                 assert not kw['authorize']()
                 return {'job_id': secrets.token_hex(16), 'text': '不得交付'}
+            with patch.object(native, 'duration', side_effect=ValueError('invalid input')):
+                invalid = await client.post(url, json=payload, headers=headers)
+                assert invalid.status_code == 400 and invalid.json()['detail'] == 'input_or_configuration'
             conn.return_value = (revoked, endpoint)
             assert (await client.post(url, json=payload, headers=headers)).status_code == 400
             assert not list(home.glob('hermes-desktop-voice-*'))
@@ -257,6 +265,62 @@ async def check():
                                   gated=gated.status_code, wrong=wrong.status_code, concurrent=len(pair),
                                   failures=len(errors), recovery=history, revoked=True, tmp_left=0,
                                   normal_uploads=len(requests), backend='mock')))
+
+async def shared_gateway():
+    from hermes_cli.web_server_profiles import _config_profile_scope
+    other = home/'profiles'/'second'
+    other.mkdir(parents=True)
+    shutil.copytree(plugin, other/'plugins/sonovect-host')
+    secondary = json.loads(json.dumps(cfg))
+    secondary['stt']['prompt'] = '第二档案'
+    (other/'config.yaml').write_text(json.dumps(secondary))
+    with _config_profile_scope('second'):
+        discover_plugins(force=True)
+        second = get_provider(provider.name)
+        assert second is not None and second is not provider
+        mod = sys.modules[type(second).__module__]
+        assert mod is not native
+    calls = []
+    def backend(action, arg, **kw):
+        assert action == 'transcribe' and kw['authorize']()
+        active = get_hermes_home().resolve()
+        assert kw['prompt'] == {home: '合成测试', other: '第二档案'}[active]
+        assert kw['digest'] == hashlib.sha256(raw).hexdigest()
+        with _config_profile_scope('default' if active == other else 'second'):
+            assert not kw['authorize']()
+        calls.append(active)
+        return {'job_id': secrets.token_hex(16), 'text': active.name}
+    url = '/api/audio/transcribe'
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://127.0.0.1') as client:
+        with patch.object(native, 'connection', return_value=(backend, endpoint)), \
+             patch.object(mod, 'connection', return_value=(backend, endpoint)):
+            async def post(profile, auth=headers):
+                return await client.post(url, params={'profile': profile}, json=payload, headers=auth)
+            assert (await post('second', {})).status_code == 401
+            assert (await post('unknown')).status_code == 404
+            assert not calls
+            pair = await asyncio.gather(post('default'), post('second'))
+            assert [r.status_code for r in pair] == [200, 200], [(r.status_code, r.text) for r in pair]
+            assert [r.json()['transcript'] for r in pair] == [home.name, other.name]
+            assert len(calls) == 2 and set(calls) == {home, other}
+            assert len(list((other/'sonovect-receipts').glob('*.json'))) == 1
+            # A desktop ticket already selects a profile, even without a query.
+            from gateway.runtime_bootstrap import TicketStore
+            from hermes_cli.dashboard_auth import native_http
+            store = TicketStore('test', frozenset({str(other)}))
+            def ticket():
+                return {native_http.HEADER: store.mint(profile_id=str(other), subject='test', purpose='native-http')}
+            with patch.object(native_http, '_native_store', return_value=(Mock(), store)), \
+                 patch('gateway.session_authorities.authority_for_profile_id', return_value=Mock()):
+                assert (await post('default', ticket())).status_code == 403
+                implicit = await client.post(url, json=payload, headers=ticket())
+                assert implicit.status_code == 200 and implicit.json()['transcript'] == other.name
+                assert len(calls) == 3 and calls[-1] == other
+            secondary['plugins']['entries']['sonovect-host']['settings']['web_recording'] = False
+            (other/'config.yaml').write_text(json.dumps(secondary))
+            assert (await post('second')).status_code == 400 and len(calls) == 3
+            print(json.dumps(dict(default=200, secondary=200, implicit=200, mismatch=403, disabled=400, uploads=len(calls))))
+
 
 async def same_registry():
     from gateway.config import Platform
@@ -320,5 +384,6 @@ try:
     check_connection()
     asyncio.run(check())
     asyncio.run(same_registry())
+    asyncio.run(shared_gateway())
 finally:
     work.cleanup()

@@ -17,36 +17,35 @@ from . import core
 URL = '/api/audio/transcribe'
 # Native limit is 25 MiB decoded. Bound the temporary JSON mirror independently.
 MAX_BODY = 36 * 1024**2
-_request = ContextVar('sonovect_recording', default=None)
+_state = None
 
 
 def install():
-    # Install before ASGI startup, not by editing an already running middleware stack.
+    # Hermes loads a separate plugin module per profile, but serves one HTTP app.
+    # Share the ContextVar (never its value) even if the launch profile loads last.
     from hermes_cli.web_server import app
-    owner = get_hermes_home().resolve()
-    if owner != get_process_hermes_home().resolve():
-        return  # a secondary profile must not install into the launch profile
-    global _request
-    existing = getattr(app.state, 'sonovect_recording_context', None)
-    if existing is None:
-        app.add_middleware(RecordingGate, owner=owner)
-        app.state.sonovect_recording_context = (Path(__file__).resolve(), owner, _request)
-    else:
-        filename, home, context = existing
-        if (filename, home) != (Path(__file__).resolve(), owner):
-            raise RuntimeError('recording_gate_restart_required')
-        _request = context
+    global _state
+    _state = app.state
+    if get_hermes_home().resolve() == get_process_hermes_home().resolve() and not hasattr(_state, 'sonovect_requests'):
+        requests = ContextVar('sonovect_recording', default=None)
+        app.add_middleware(RecordingGate, requests=requests)
+        _state.sonovect_requests = requests
+
+
+def current_request():
+    requests = getattr(_state, 'sonovect_requests', None)
+    return requests.get() if requests is not None else None
 
 
 class RecordingGate:
-    def __init__(self, app, owner):
-        self.app, self.owner = app, owner
+    def __init__(self, app, requests):
+        self.app, self.requests = app, requests
 
     async def __call__(self, scope, receive, send):
         if (scope['type'] != 'http' or scope['method'] != 'POST' or scope['path'] != URL):
             return await self.app(scope, receive, send)
-        grant = Recording(scope, self.owner)
-        token = _request.set(grant)
+        grant = Recording(scope)
+        token = self.requests.set(grant)
 
         async def observe():
             # Never consume early, replay, or alter a frame. Hermes still runs all auth,
@@ -67,12 +66,12 @@ class RecordingGate:
             await self.app(scope, observe, send)
         finally:
             grant.close()
-            _request.reset(token)
+            self.requests.reset(token)
 
 
 class Recording:
-    def __init__(self, scope, home):
-        self.scope, self.home = scope, home
+    def __init__(self, scope):
+        self.scope = scope
         self.body = bytearray()
         self.active, self.complete = True, False
         self.once = Lock()
@@ -82,20 +81,20 @@ class Recording:
         self.body.clear()
         self.scope = None
 
-    def authorized(self):
+    def authorized(self, home):
         from hermes_cli import web_server as web
         from hermes_cli.web_routers.audio import transcribe_audio_upload
         from starlette.requests import Request
         scope = self.scope
-        if (not self.active or not self.complete or _request.get() is not self
-                or get_hermes_home().resolve() != self.home or not scope
+        if (not self.active or not self.complete or current_request() is not self
+                or get_hermes_home().resolve() != home or not scope
                 or scope.get('app') is not web.app or scope.get('endpoint') is not transcribe_audio_upload):
             return False
         request = Request(scope)
         principal = getattr(request.state, 'native_http_principal', None)
         if principal:
             return (principal.get('purpose') == 'native-http'
-                    and Path(principal['profile_id']).resolve() == self.home)
+                    and Path(principal['profile_id']).resolve() == home)
         if getattr(web.app.state, 'auth_required', False):
             from hermes_cli.dashboard_auth import Session
             from hermes_cli import webapp_sign_in
@@ -106,7 +105,9 @@ class Recording:
         return web._has_valid_session_token(request)
 
     def claim(self, path):
-        if not self.authorized() or not self.once.acquire(blocking=False):
+        # The audio handler has now resolved the authenticated request's profile.
+        home = get_hermes_home().resolve()
+        if not self.authorized(home) or not self.once.acquire(blocking=False):
             raise PermissionError
         try:
             data = json.loads(self.body, object_pairs_hook=core.unique)['data_url']
@@ -121,12 +122,8 @@ class Recording:
             raise PermissionError
 
         def current():
-            return (self.authorized() and path.resolve(strict=True) == path
+            return (self.authorized(home) and path.resolve(strict=True) == path
                     and core.identity(path.lstat()) == version)
 
         operation = secrets.token_hex(16)
-        return core.Turn(self.home, 'web', operation, 'http', operation, 0, time.time(), current)
-
-
-def current_request():
-    return _request.get()
+        return core.Turn(home, 'web', operation, 'http', operation, 0, time.time(), current)
