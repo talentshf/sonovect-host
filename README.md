@@ -49,3 +49,12 @@ hermes plugins update sonovect-host
 ```
 
 Hermes compares the installed commit with the default branch on GitHub. Every push to that branch can be offered as an update, including documentation changes. Use a branch for work in progress. A pinned installation does not follow the branch. Automatic installation depends on each profile's Hermes policy and review checks. Restart an idle gateway after updating to load the new code.
+
+## Offline integration checks
+
+Run with the Hermes environment's Python from this repository. Use a short synthetic WebM with an audio track. The test creates a disposable profile and replaces the transcription transport with an in-process stub. It checks profile and file authorization, endpoint pinning, cookie logout, concurrency, recovery, duplicate delivery and temporary file cleanup.
+
+```sh
+python -I -B tests/integration.py /path/to/hermes-agent /path/to/synthetic.webm
+python -I -B tests/integration.py /path/to/hermes-agent /path/to/synthetic.webm --web-first
+```
